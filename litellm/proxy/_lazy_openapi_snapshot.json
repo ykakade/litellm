@@ -19363,6 +19363,46 @@
   "guardrails": {
     "components": {
       "schemas": {
+        "ApplyGuardrailChainResponse": {
+          "properties": {
+            "blocked_by": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The guardrail that blocked and stopped the chain, when it is configured to answer blocks with a message. 'response_text' is then that message.",
+              "title": "Blocked By"
+            },
+            "guardrail_results": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/components/schemas/GuardrailFindings"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What each guardrail that ran reported, in order. Set when 'response_format' is 'native'.",
+              "title": "Guardrail Results"
+            },
+            "response_text": {
+              "title": "Response Text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "response_text"
+          ],
+          "title": "ApplyGuardrailChainResponse",
+          "type": "object"
+        },
         "ApplyGuardrailRequest": {
           "properties": {
             "entities": {
@@ -19380,8 +19420,32 @@
               "title": "Entities"
             },
             "guardrail_name": {
-              "title": "Guardrail Name",
-              "type": "string"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Guardrail Name"
+            },
+            "guardrail_names": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 10,
+                  "minItems": 1,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Guardrails to run in order, each one on the text the previous one returned. 'messages' and 'images' reach every guardrail unchanged. The first block or error stops the chain. Send this or 'guardrail_name', not both.",
+              "title": "Guardrail Names"
             },
             "images": {
               "anyOf": [
@@ -19452,9 +19516,6 @@
               "type": "string"
             }
           },
-          "required": [
-            "guardrail_name"
-          ],
           "title": "ApplyGuardrailRequest",
           "type": "object"
         },
@@ -20853,6 +20914,40 @@
             "litellm_params"
           ],
           "title": "Guardrail",
+          "type": "object"
+        },
+        "GuardrailFindings": {
+          "properties": {
+            "findings": {
+              "items": {
+                "anyOf": [
+                  {
+                    "additionalProperties": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "items": {
+                      "$ref": "#/components/schemas/JsonValue"
+                    },
+                    "type": "array"
+                  }
+                ]
+              },
+              "title": "Findings",
+              "type": "array"
+            },
+            "guardrail_name": {
+              "title": "Guardrail Name",
+              "type": "string"
+            }
+          },
+          "required": [
+            "guardrail_name",
+            "findings"
+          ],
+          "title": "GuardrailFindings",
           "type": "object"
         },
         "GuardrailInfoResponse": {
@@ -24574,7 +24669,7 @@
     "paths": {
       "/apply_guardrail": {
         "post": {
-          "description": "Apply a guardrail to text input and return the processed result.\n\nThis endpoint allows testing guardrails by applying them to custom text inputs.",
+          "description": "Apply a guardrail to text input and return the processed result.\n\nThis endpoint allows testing guardrails by applying them to custom text inputs.\n\nSend `guardrail_names` instead of `guardrail_name` to run several guardrails in the order given, each one on the\ntext the previous one returned. The first block or error stops the chain, and the error names the guardrail that\nraised it in `provider_specific_fields.guardrail_name`.",
           "operationId": "apply_guardrail_apply_guardrail_post",
           "requestBody": {
             "content": {
@@ -24592,6 +24687,9 @@
                 "application/json": {
                   "schema": {
                     "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/ApplyGuardrailChainResponse"
+                      },
                       {
                         "$ref": "#/components/schemas/ApplyGuardrailResponse"
                       },
@@ -24684,7 +24782,7 @@
       },
       "/guardrails/apply_guardrail": {
         "post": {
-          "description": "Apply a guardrail to text input and return the processed result.\n\nThis endpoint allows testing guardrails by applying them to custom text inputs.",
+          "description": "Apply a guardrail to text input and return the processed result.\n\nThis endpoint allows testing guardrails by applying them to custom text inputs.\n\nSend `guardrail_names` instead of `guardrail_name` to run several guardrails in the order given, each one on the\ntext the previous one returned. The first block or error stops the chain, and the error names the guardrail that\nraised it in `provider_specific_fields.guardrail_name`.",
           "operationId": "apply_guardrail_guardrails_apply_guardrail_post",
           "requestBody": {
             "content": {
@@ -24702,6 +24800,9 @@
                 "application/json": {
                   "schema": {
                     "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/ApplyGuardrailChainResponse"
+                      },
                       {
                         "$ref": "#/components/schemas/ApplyGuardrailResponse"
                       },

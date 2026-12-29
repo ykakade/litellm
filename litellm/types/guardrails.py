@@ -1609,8 +1609,21 @@ class GuardrailResponseFormat(Enum):
     NATIVE = "native"
 
 
+MAX_CHAINED_GUARDRAILS: Final = 10
+
+
 class ApplyGuardrailRequest(LiteLLMBaseModel):
-    guardrail_name: str
+    guardrail_name: str | None = None
+    guardrail_names: tuple[str, ...] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_CHAINED_GUARDRAILS,
+        description=(
+            "Guardrails to run in order, each one on the text the previous one returned. "
+            "'messages' and 'images' reach every guardrail unchanged. "
+            "The first block or error stops the chain. Send this or 'guardrail_name', not both."
+        ),
+    )
     text: str = ""
     images: tuple[str, ...] | None = Field(
         default=None,
@@ -1630,9 +1643,43 @@ class ApplyGuardrailRequest(LiteLLMBaseModel):
             raise ValueError("Provide 'text', 'images', or both.")
         return self
 
+    @model_validator(mode="after")
+    def _require_one_target(self) -> "ApplyGuardrailRequest":
+        if (self.guardrail_name is None) == (self.guardrail_names is None):
+            raise ValueError("Provide exactly one of 'guardrail_name' or 'guardrail_names'.")
+        if self.guardrail_names is not None and len(frozenset(self.guardrail_names)) != len(self.guardrail_names):
+            raise ValueError("'guardrail_names' must not repeat a guardrail.")
+        return self
+
+    @property
+    def requested_names(self) -> tuple[str, ...]:
+        single: Final = () if self.guardrail_name is None else (self.guardrail_name,)
+        return self.guardrail_names or single
+
 
 class ApplyGuardrailResponse(LiteLLMBaseModel):
     response_text: str
+
+
+class GuardrailFindings(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    guardrail_name: str
+    findings: tuple[NativeGuardrailResponse, ...]
+
+
+class ApplyGuardrailChainResponse(ApplyGuardrailResponse):  # frozen-ok: success hooks rewrite response_text in place
+    blocked_by: str | None = Field(
+        default=None,
+        description=(
+            "The guardrail that blocked and stopped the chain, when it is configured to answer blocks "
+            "with a message. 'response_text' is then that message."
+        ),
+    )
+    guardrail_results: tuple[GuardrailFindings, ...] | None = Field(
+        default=None,
+        description="What each guardrail that ran reported, in order. Set when 'response_format' is 'native'.",
+    )
 
 
 class PatchGuardrailRequest(LiteLLMBaseModel):

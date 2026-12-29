@@ -9,6 +9,7 @@ import json
 import os
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType, UnionType
@@ -46,7 +47,7 @@ from litellm.litellm_core_utils.litellm_logging import get_masked_values, is_mas
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.litellm_core_utils.untyped import as_fields
 from litellm.litellm_core_utils.url_utils import SSRFError, async_validate_outbound_url
-from litellm.proxy._types import AUDIT_ACTIONS, LitellmTableNames, LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy._types import AUDIT_ACTIONS, LitellmTableNames, LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.callback_utils import CALLBACK_VAR_ENCRYPTED_PREFIX
 from litellm.proxy.common_utils.openai_error_payload import status_typed_proxy_exception
@@ -80,7 +81,10 @@ from litellm.proxy.guardrails.guardrail_registry import (
 from litellm.proxy.guardrails.response_handlers import (
     GUARDRAIL_RESPONSE_HANDLERS,
     GuardrailEndpointResponse,
+    GuardrailStep,
     StandardGuardrailResponseHandler,
+    accept_chain_hook_result,
+    build_chain_response,
 )
 from litellm.proxy.guardrails.role_rules import (
     changed_info,
@@ -2891,7 +2895,7 @@ def _logged_user_message(request: ApplyGuardrailRequest) -> ChatCompletionUserMe
 
 
 async def _guardrail_response_after_success_hook(
-    response_handler: StandardGuardrailResponseHandler,
+    accept_hook_result: Callable[[GuardrailEndpointResponse, object], GuardrailEndpointResponse],
     proxy_logging_obj: _GuardrailProxyLogging,
     data: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
@@ -2903,7 +2907,7 @@ async def _guardrail_response_after_success_hook(
             user_api_key_dict=user_api_key_dict,
             response=response,
         )
-        return response_handler.accept_hook_result(response, modified)
+        return accept_hook_result(response, modified)
     except Exception:
         verbose_proxy_logger.exception("apply_guardrail: post_call_success_hook failed")
     return response
@@ -2934,18 +2938,113 @@ async def _run_guardrail(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _GuardrailAnswer:
+    inputs: GenericGuardrailAPIInputs
+    blocked: bool
+
+
 async def _run_guardrail_answering_blocks(
     active_guardrail: CustomGuardrail,
     request: ApplyGuardrailRequest,
     request_data: dict[str, object],  # mutable-ok: the guardrail records its verdict on the request dict
     input_type: Literal["request", "response"],
-) -> GenericGuardrailAPIInputs:
+) -> _GuardrailAnswer:
     try:
-        return await _run_guardrail(active_guardrail, request, request_data, input_type)
+        return _GuardrailAnswer(await _run_guardrail(active_guardrail, request, request_data, input_type), False)
     except ModifyResponseException as block:
         if getattr(active_guardrail, "disable_exception_on_block", False) is not True:
             raise
-        return {"texts": [block.message]}
+        return _GuardrailAnswer({"texts": [block.message]}, True)
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestedGuardrail:
+    name: str
+    guardrail: CustomGuardrail
+
+
+@dataclass(frozen=True, slots=True)
+class _GuardrailFailure:
+    guardrail_name: str
+    error: Exception
+
+
+async def _requested_guardrail(guardrail_name: str, user_api_key_dict: UserAPIKeyAuth) -> _RequestedGuardrail:
+    from litellm.proxy.common_utils.registry_read_through import get_initialized_guardrail_with_read_through
+
+    guardrail: Final = await get_initialized_guardrail_with_read_through(guardrail_name=guardrail_name)
+    caller_team: Final = {"metadata": {"user_api_key_team_id": user_api_key_dict.team_id}}
+    if guardrail is None or not (
+        may(user_api_key_dict, Permission.GUARDRAIL_TEST) or guardrail.team_scope_allows(caller_team)
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Guardrail '{guardrail_name}' not found. Please ensure the guardrail is configured in your LiteLLM proxy.",
+        )
+    return _RequestedGuardrail(guardrail_name, guardrail)
+
+
+async def _run_guardrail_step(
+    requested: _RequestedGuardrail,
+    request: ApplyGuardrailRequest,
+    response_handler: StandardGuardrailResponseHandler,
+    data: dict[str, object],  # mutable-ok: the logged request receives the guardrail's verdict
+    litellm_logging_obj: object,
+) -> GuardrailStep | _GuardrailFailure:
+    request_data: Final = dict(response_handler.prepare_request_data(request))
+    input_type: Final = response_handler.resolve_input_type(request, requested.guardrail)
+    try:
+        answer: Final = await _run_guardrail_answering_blocks(requested.guardrail, request, request_data, input_type)
+    except Exception as error:  # noqa: BLE001  # any guardrail error stops the chain, and the caller re-raises it
+        return _GuardrailFailure(requested.name, error)
+    finally:
+        _record_verdict_for_logging(request_data, data, litellm_logging_obj)
+    texts: Final = answer.inputs.get("texts", [])
+    return GuardrailStep(
+        guardrail_name=requested.name,
+        processed_inputs=answer.inputs,
+        request_data=request_data,
+        output_text=texts[0] if texts else request.text,
+        blocked=answer.blocked,
+    )
+
+
+async def _run_guardrails(
+    requested: tuple[_RequestedGuardrail, ...],
+    request: ApplyGuardrailRequest,
+    response_handler: StandardGuardrailResponseHandler,
+    data: dict[str, object],  # mutable-ok: the logged request receives every guardrail's verdict
+    litellm_logging_obj: object,
+) -> tuple[GuardrailStep, ...] | _GuardrailFailure:
+    """Run each guardrail on the text the previous one returned, stopping at the first block or error."""
+    current: Final = request.model_copy(update={"guardrail_name": requested[0].name})
+    step: Final = await _run_guardrail_step(requested[0], current, response_handler, data, litellm_logging_obj)
+    if isinstance(step, _GuardrailFailure):
+        return step
+    if step.blocked or len(requested) == 1:
+        return (step,)
+    remaining: Final = await _run_guardrails(
+        requested[1:],
+        request.model_copy(update={"text": step.output_text}),
+        response_handler,
+        data,
+        litellm_logging_obj,
+    )
+    return remaining if isinstance(remaining, _GuardrailFailure) else (step, *remaining)
+
+
+def _naming_guardrail(error: ProxyException, guardrail_name: str) -> ProxyException:
+    return ProxyException(
+        message=error.message,
+        type=error.type,
+        param=error.param,
+        code=error.code,
+        headers=error.headers,
+        openai_code=None if error.openai_code is None else str(error.openai_code),
+        provider_specific_fields={**(error.provider_specific_fields or {}), "guardrail_name": guardrail_name},
+        keep_status=True,
+    )
 
 
 def _record_verdict_for_logging(
@@ -2962,7 +3061,7 @@ def _record_verdict_for_logging(
 
 
 async def _emit_guardrail_success_logs(
-    response_handler: StandardGuardrailResponseHandler,
+    accept_hook_result: Callable[[GuardrailEndpointResponse, object], GuardrailEndpointResponse],
     proxy_logging_obj: _GuardrailProxyLogging,
     litellm_logging_obj: _GuardrailLoggingObj | None,
     data: Mapping[str, object],
@@ -2972,7 +3071,7 @@ async def _emit_guardrail_success_logs(
 ) -> GuardrailEndpointResponse:
     """Apply the success hook and log the response returned to the caller."""
     updated_response: Final = await _guardrail_response_after_success_hook(
-        response_handler, proxy_logging_obj, data, user_api_key_dict, response
+        accept_hook_result, proxy_logging_obj, data, user_api_key_dict, response
     )
 
     # Build the logging payload after post_call_success_hook so that logged
@@ -3015,6 +3114,10 @@ async def apply_guardrail(
     Apply a guardrail to text input and return the processed result.
 
     This endpoint allows testing guardrails by applying them to custom text inputs.
+
+    Send `guardrail_names` instead of `guardrail_name` to run several guardrails in the order given, each one on the
+    text the previous one returned. The first block or error stops the chain, and the error names the guardrail that
+    raised it in `provider_specific_fields.guardrail_name`.
     """
     import traceback
 
@@ -3035,31 +3138,24 @@ async def apply_guardrail(
     )
 
     data: dict[str, object] = {
-        "guardrail_name": request.guardrail_name,
+        **(
+            {"guardrail_name": request.guardrail_name}
+            if request.guardrail_names is None
+            else {"guardrail_names": list(request.guardrail_names)}
+        ),
         "input": [request.text],
         "messages": request.messages or [],
         **({"images": list(request.images)} if request.images else {}),
         "metadata": {"route": "/apply_guardrail"},
     }
     litellm_logging_obj = None
+    stopped_by: str | None = None  # rebind-ok: the except block names the guardrail that failed
     start_time: Final = datetime.now(timezone.utc)
 
-    from litellm.proxy.common_utils.registry_read_through import (
-        get_initialized_guardrail_with_read_through,
-    )
-
     try:
-        active_guardrail: Final[CustomGuardrail | None] = await get_initialized_guardrail_with_read_through(
-            guardrail_name=request.guardrail_name
+        requested: Final = tuple(
+            [await _requested_guardrail(name, user_api_key_dict) for name in request.requested_names]
         )
-        caller_team: Final = {"metadata": {"user_api_key_team_id": user_api_key_dict.team_id}}
-        if active_guardrail is None or not (
-            may(user_api_key_dict, Permission.GUARDRAIL_TEST) or active_guardrail.team_scope_allows(caller_team)
-        ):
-            raise HTTPException(
-                status_code=404,
-                detail=f"Guardrail '{request.guardrail_name}' not found. Please ensure the guardrail is configured in your LiteLLM proxy.",
-            )
 
         request_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
         (
@@ -3079,15 +3175,15 @@ async def apply_guardrail(
             _patch_logging_obj_for_guardrail(litellm_logging_obj, request)
 
         response_handler: Final = GUARDRAIL_RESPONSE_HANDLERS[request.response_format]
-        request_data: Final = dict(response_handler.prepare_request_data(request))
-        input_type: Final = response_handler.resolve_input_type(request, active_guardrail)
-        try:
-            guardrailed_inputs: Final = await _run_guardrail_answering_blocks(
-                active_guardrail, request, request_data, input_type
-            )
-        finally:
-            _record_verdict_for_logging(request_data, data, litellm_logging_obj)
-        response: Final = response_handler.build_response(request, guardrailed_inputs, request_data)
+        steps: Final = await _run_guardrails(requested, request, response_handler, data, litellm_logging_obj)
+        if isinstance(steps, _GuardrailFailure):
+            stopped_by = steps.guardrail_name  # rebind-ok: the except block names the guardrail that failed
+            raise steps.error
+        response: Final = (
+            response_handler.build_response(request, steps[0].processed_inputs, steps[0].request_data)
+            if request.guardrail_names is None
+            else build_chain_response(request, steps)
+        )
     except Exception as e:
         if litellm_logging_obj is not None:
             data[GUARDRAIL_ENDPOINT_FAILURE_KEY] = GUARDRAIL_ENDPOINT_FAILURE
@@ -3116,11 +3212,18 @@ async def apply_guardrail(
                 e = transformed_exception
         except Exception:
             verbose_proxy_logger.exception("apply_guardrail: post_call_failure_hook failed")
-        raise handle_exception_on_proxy(status_typed_proxy_exception(e) if isinstance(e, HTTPException) else e)
+        public_error: Final = handle_exception_on_proxy(
+            status_typed_proxy_exception(e) if isinstance(e, HTTPException) else e
+        )
+        if request.guardrail_names is None or stopped_by is None:
+            raise public_error
+        raise _naming_guardrail(public_error, stopped_by)
 
     # Success logging outside except so a hook error never triggers failure handlers.
     logged_response: Final = await _emit_guardrail_success_logs(
-        response_handler=response_handler,
+        accept_hook_result=response_handler.accept_hook_result
+        if request.guardrail_names is None
+        else accept_chain_hook_result,
         proxy_logging_obj=proxy_logging_obj,
         litellm_logging_obj=litellm_logging_obj,
         data=data,

@@ -1,6 +1,7 @@
 """Response policies for the standalone guardrail endpoint."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
 
@@ -11,15 +12,17 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.types.guardrails import (
+    ApplyGuardrailChainResponse,
     ApplyGuardrailRequest,
     ApplyGuardrailResponse,
     GuardrailEventHooks,
+    GuardrailFindings,
     GuardrailResponseFormat,
     NativeGuardrailResponse,
 )
 from litellm.types.utils import GenericGuardrailAPIInputs
 
-GuardrailEndpointResponse: TypeAlias = ApplyGuardrailResponse | NativeGuardrailResponse
+GuardrailEndpointResponse: TypeAlias = ApplyGuardrailChainResponse | ApplyGuardrailResponse | NativeGuardrailResponse
 _NATIVE_RESPONSE: Final[TypeAdapter[NativeGuardrailResponse]] = TypeAdapter(NativeGuardrailResponse)
 
 
@@ -66,6 +69,18 @@ class _NativeGuardrailMetadata(BaseModel):
     standard_logging_guardrail_information: tuple[_NativeGuardrailRecord, ...] = ()
 
 
+def _native_findings(
+    guardrail_name: str | None, request_data: Mapping[str, object]
+) -> tuple[dict[str, JsonValue] | list[JsonValue], ...]:  # mutable-ok: pydantic parses provider JSON into these
+    metadata: Final = request_data.get(get_metadata_variable_name_from_kwargs(request_data))
+    recorded: Final = _NativeGuardrailMetadata.model_validate_json(safe_dumps(metadata if metadata is not None else {}))
+    return tuple(
+        record.guardrail_response
+        for record in recorded.standard_logging_guardrail_information
+        if record.guardrail_name == guardrail_name and isinstance(record.guardrail_response, (dict, list))
+    )
+
+
 class NativeGuardrailResponseHandler(StandardGuardrailResponseHandler):
     """Return structured findings recorded by this guardrail invocation."""
 
@@ -82,15 +97,7 @@ class NativeGuardrailResponseHandler(StandardGuardrailResponseHandler):
         processed_inputs: GenericGuardrailAPIInputs,
         request_data: Mapping[str, object],
     ) -> GuardrailEndpointResponse:
-        metadata: Final = request_data.get(get_metadata_variable_name_from_kwargs(request_data))
-        recorded: Final = _NativeGuardrailMetadata.model_validate_json(
-            safe_dumps(metadata if metadata is not None else {})
-        )
-        findings: Final = tuple(
-            record.guardrail_response
-            for record in recorded.standard_logging_guardrail_information
-            if record.guardrail_name == request.guardrail_name and isinstance(record.guardrail_response, (dict, list))
-        )
+        findings: Final = _native_findings(request.guardrail_name, request_data)
         if not findings:
             raise HTTPException(
                 status_code=422,
@@ -112,3 +119,37 @@ GUARDRAIL_RESPONSE_HANDLERS: Final[Mapping[GuardrailResponseFormat, StandardGuar
         }
     )
 )
+
+
+@dataclass(frozen=True, slots=True)
+class GuardrailStep:
+    guardrail_name: str
+    processed_inputs: GenericGuardrailAPIInputs
+    request_data: Mapping[str, object]
+    output_text: str
+    blocked: bool
+
+
+def build_chain_response(request: ApplyGuardrailRequest, steps: Sequence[GuardrailStep]) -> ApplyGuardrailChainResponse:
+    last: Final = steps[-1]
+    return ApplyGuardrailChainResponse(
+        response_text=last.output_text,
+        blocked_by=last.guardrail_name if last.blocked else None,
+        guardrail_results=tuple(
+            GuardrailFindings(
+                guardrail_name=step.guardrail_name,
+                findings=_native_findings(step.guardrail_name, step.request_data),
+            )
+            for step in steps
+        )
+        if request.response_format is GuardrailResponseFormat.NATIVE
+        else None,
+    )
+
+
+def accept_chain_hook_result(original: GuardrailEndpointResponse, modified: object) -> GuardrailEndpointResponse:
+    if isinstance(modified, ApplyGuardrailChainResponse):
+        return modified
+    if isinstance(original, ApplyGuardrailChainResponse) and isinstance(modified, ApplyGuardrailResponse):
+        return original.model_copy(update={"response_text": modified.response_text})
+    return original

@@ -62,12 +62,15 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payloa
 MOCK_ADMIN_USER = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
 _REQUEST: Final = Request(scope={"type": "http"})
 from litellm.proxy.guardrails.guardrail_registry import (
+    GuardrailRegistry,
     InMemoryGuardrailHandler,
     encrypt_guardrail_litellm_params,
     guardrail_from_db_row,
 )
 from litellm.types.guardrails import (
+    MAX_CHAINED_GUARDRAILS,
     ApplyGuardrailRequest,
+    ApplyGuardrailResponse,
     BaseLitellmParams,
     Guardrail,
     GuardrailEventHooks,
@@ -5353,3 +5356,220 @@ async def test_apply_guardrail_still_accepts_an_explicitly_empty_text(mocker: Mo
 
     assert call.response.status_code == 200
     assert call.response.json() == {"response_text": ""}
+
+
+class _ChainedGuardrail(CustomGuardrail):
+    def __init__(
+        self,
+        guardrail_name: str,
+        error: Exception | None = None,
+        team_id: str | None = None,
+        block_message: str | None = None,
+        finding: Mapping[str, object] | None = None,
+    ) -> None:
+        super().__init__(guardrail_name=guardrail_name, event_hook=GuardrailEventHooks.pre_call)
+        self.error: Final = error
+        self.team_id = team_id
+        self.block_message: Final = block_message
+        self.disable_exception_on_block = block_message is not None
+        self.finding: Final = finding
+        self.scanned: Final[list[str]] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: Logging | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        text: Final = inputs["texts"][0]
+        self.scanned.append(text)
+        if self.finding is not None:
+            self.add_standard_logging_guardrail_information_to_request_data(
+                guardrail_json_response=self.finding, request_data=request_data, guardrail_status="success"
+            )
+        if self.error is not None:
+            raise self.error
+        if self.block_message is not None:
+            raise ModifyResponseException(
+                message=self.block_message,
+                model="apply_guardrail",
+                request_data=request_data,
+                guardrail_name=self.guardrail_name,
+            )
+        return {"texts": [f"{text}>{self.guardrail_name}"]}
+
+
+async def _apply_chain(
+    mocker: MockerFixture,
+    guardrails: Sequence[_ChainedGuardrail],
+    names: Sequence[str],
+    body: Mapping[str, object] = MappingProxyType({}),
+    hook: CustomLogger | None = None,
+) -> _BedrockGuardrailCall:
+    return await _apply_bedrock_guardrail_over_http(
+        mocker,
+        (_BEDROCK_TEXT_ALLOWED,),
+        {"guardrail_name": None, "guardrail_names": list(names), "text": "hi", **body},
+        other_loggers=(*guardrails, *((hook,) if hook is not None else ())),
+    )
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_list_runs_in_the_order_given_on_the_previous_output(mocker: MockerFixture) -> None:
+    alpha, beta, gamma = (_ChainedGuardrail(name) for name in ("alpha", "beta", "gamma"))
+
+    call: Final = await _apply_chain(mocker, (alpha, beta, gamma), ("gamma", "alpha", "beta"))
+
+    assert call.response.status_code == 200, call.response.text
+    assert call.response.json() == {
+        "response_text": "hi>gamma>alpha>beta",
+        "blocked_by": None,
+        "guardrail_results": None,
+    }
+    assert (gamma.scanned, alpha.scanned, beta.scanned) == (["hi"], ["hi>gamma"], ["hi>gamma>alpha"])
+    assert call.logged["status"] == "success"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        HTTPException(status_code=400, detail="contains a secret"),
+        HTTPException(status_code=429, detail="busy", headers={"Retry-After": "3"}),
+        RuntimeError("provider unreachable"),
+    ],
+    ids=["block", "rate-limited", "provider-error"],
+)
+async def test_apply_guardrail_list_stops_at_the_first_error_and_names_its_guardrail(
+    mocker: MockerFixture, error: Exception
+) -> None:
+    first, failing, never = _ChainedGuardrail("first"), _ChainedGuardrail("failing", error), _ChainedGuardrail("never")
+
+    alone: Final = await _apply_bedrock_guardrail_over_http(
+        mocker, (), {"guardrail_name": "failing", "text": "hi"}, other_loggers=(failing,)
+    )
+    call: Final = await _apply_chain(mocker, (first, failing, never), ("first", "failing", "never"))
+
+    assert "provider_specific_fields" not in alone.response.json()["error"]
+    assert call.response.status_code == alone.response.status_code
+    assert call.response.headers.get("retry-after") == alone.response.headers.get("retry-after")
+    assert call.response.json()["error"] == {
+        **alone.response.json()["error"],
+        "provider_specific_fields": {"guardrail_name": "failing"},
+    }
+    assert (first.scanned, never.scanned) == (["hi"], [])
+    assert call.logged["status"] == "failure"
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_list_stops_at_a_block_answered_with_a_message(mocker: MockerFixture) -> None:
+    blocking, never = _ChainedGuardrail("blocking", block_message="not allowed"), _ChainedGuardrail("never")
+
+    call: Final = await _apply_chain(mocker, (blocking, never), ("blocking", "never"))
+
+    assert call.response.status_code == 200, call.response.text
+    assert call.response.json() == {
+        "response_text": "not allowed",
+        "blocked_by": "blocking",
+        "guardrail_results": None,
+    }
+    assert never.scanned == []
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_list_native_reports_findings_per_guardrail_and_logs_every_verdict(
+    mocker: MockerFixture,
+) -> None:
+    pii, silent, toxicity = (
+        _ChainedGuardrail("pii", finding={"entities": 1}),
+        _ChainedGuardrail("silent"),
+        _ChainedGuardrail("toxicity", finding={"score": 0.1}),
+    )
+
+    call: Final = await _apply_chain(
+        mocker, (pii, silent, toxicity), ("pii", "silent", "toxicity"), {"response_format": "native"}
+    )
+
+    assert call.response.status_code == 200, call.response.text
+    assert call.response.json() == {
+        "response_text": "hi>pii>silent>toxicity",
+        "blocked_by": None,
+        "guardrail_results": [
+            {"guardrail_name": "pii", "findings": [{"entities": 1}]},
+            {"guardrail_name": "silent", "findings": []},
+            {"guardrail_name": "toxicity", "findings": [{"score": 0.1}]},
+        ],
+    }
+    assert [name for name, _ in _logged_verdicts(call)] == ["pii", "silent", "toxicity"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unavailable", ["missing", "other-team"])
+async def test_apply_guardrail_list_runs_nothing_when_the_caller_cannot_use_one_of_them(
+    mocker: MockerFixture, unavailable: str
+) -> None:
+    allowed, foreign = _ChainedGuardrail("allowed"), _ChainedGuardrail("other-team", team_id="team-b")
+
+    _patch_apply_guardrail_env(mocker, {})
+    mocker.patch("litellm.proxy.guardrails.guardrail_endpoints.GUARDRAIL_REGISTRY", GuardrailRegistry())
+    mocker.patch.object(litellm, "callbacks", [allowed, foreign])
+    with pytest.raises(ProxyException, match=f"Guardrail '{unavailable}' not found") as raised:
+        await apply_guardrail(
+            fastapi_request=mocker.Mock(),
+            request=ApplyGuardrailRequest(guardrail_names=("allowed", unavailable), text="hi"),
+            user_api_key_dict=UserAPIKeyAuth(team_id="team-a"),
+        )
+
+    assert raised.value.code == "404"
+    assert (allowed.scanned, foreign.scanned) == ([], [])
+
+
+class _RedactingHook(CustomLogger):
+    def __init__(self, in_place: bool) -> None:
+        super().__init__()
+        self.in_place: Final = in_place
+
+    async def async_post_call_success_hook(
+        self, data: dict, user_api_key_dict: UserAPIKeyAuth, response: ApplyGuardrailResponse
+    ) -> ApplyGuardrailResponse:
+        if not self.in_place:
+            return ApplyGuardrailResponse(response_text="redacted")
+        response.response_text = "redacted"
+        return response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", ["standard", "native"])
+@pytest.mark.parametrize("in_place", [True, False])
+async def test_apply_guardrail_list_returns_the_text_a_success_hook_rewrote(
+    mocker: MockerFixture, response_format: str, in_place: bool
+) -> None:
+    guardrail: Final = _ChainedGuardrail("pii", finding={"entities": 1})
+
+    call: Final = await _apply_chain(
+        mocker, (guardrail,), ("pii",), {"response_format": response_format}, hook=_RedactingHook(in_place)
+    )
+
+    findings: Final = [{"guardrail_name": "pii", "findings": [{"entities": 1}]}]
+    assert call.response.json() == {
+        "response_text": "redacted",
+        "blocked_by": None,
+        "guardrail_results": findings if response_format == "native" else None,
+    }
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ({}, "exactly one of 'guardrail_name' or 'guardrail_names'"),
+        ({"guardrail_name": "a", "guardrail_names": ["b"]}, "exactly one of 'guardrail_name' or 'guardrail_names'"),
+        ({"guardrail_names": []}, "at least 1 item"),
+        ({"guardrail_names": ["a", "b", "a"]}, "must not repeat"),
+        ({"guardrail_names": [f"g-{i}" for i in range(MAX_CHAINED_GUARDRAILS + 1)]}, "at most"),
+    ],
+    ids=["neither", "both", "empty", "repeated", "too-long"],
+)
+def test_apply_guardrail_request_refuses_an_unusable_guardrail_list(body: Mapping[str, object], reason: str) -> None:
+    with pytest.raises(ValidationError, match=reason):
+        ApplyGuardrailRequest.model_validate({"text": "hi", **body})

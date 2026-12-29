@@ -1255,6 +1255,10 @@ export interface paths {
          * @description Apply a guardrail to text input and return the processed result.
          *
          *     This endpoint allows testing guardrails by applying them to custom text inputs.
+         *
+         *     Send `guardrail_names` instead of `guardrail_name` to run several guardrails in the order given, each one on the
+         *     text the previous one returned. The first block or error stops the chain, and the error names the guardrail that
+         *     raised it in `provider_specific_fields.guardrail_name`.
          */
         post: operations["apply_guardrail_apply_guardrail_post"];
         delete?: never;
@@ -7386,6 +7390,10 @@ export interface paths {
          * @description Apply a guardrail to text input and return the processed result.
          *
          *     This endpoint allows testing guardrails by applying them to custom text inputs.
+         *
+         *     Send `guardrail_names` instead of `guardrail_name` to run several guardrails in the order given, each one on the
+         *     text the previous one returned. The first block or error stops the chain, and the error names the guardrail that
+         *     raised it in `provider_specific_fields.guardrail_name`.
          */
         post: operations["apply_guardrail_guardrails_apply_guardrail_post"];
         delete?: never;
@@ -30373,12 +30381,32 @@ export interface components {
          * @enum {string}
          */
         AppResourceType: "team" | "project" | "virtual_key";
+        /** ApplyGuardrailChainResponse */
+        ApplyGuardrailChainResponse: {
+            /**
+             * Blocked By
+             * @description The guardrail that blocked and stopped the chain, when it is configured to answer blocks with a message. 'response_text' is then that message.
+             */
+            blocked_by?: string | null;
+            /**
+             * Guardrail Results
+             * @description What each guardrail that ran reported, in order. Set when 'response_format' is 'native'.
+             */
+            guardrail_results?: components["schemas"]["GuardrailFindings"][] | null;
+            /** Response Text */
+            response_text: string;
+        };
         /** ApplyGuardrailRequest */
         ApplyGuardrailRequest: {
             /** Entities */
             entities?: components["schemas"]["PiiEntityType"][] | null;
             /** Guardrail Name */
-            guardrail_name: string;
+            guardrail_name?: string | null;
+            /**
+             * Guardrail Names
+             * @description Guardrails to run in order, each one on the text the previous one returned. 'messages' and 'images' reach every guardrail unchanged. The first block or error stops the chain. Send this or 'guardrail_name', not both.
+             */
+            guardrail_names?: string[] | null;
             /**
              * Images
              * @description One image to scan, as a base64 data URI. Only Bedrock guardrails scan images.
@@ -39005,6 +39033,15 @@ export interface components {
             team_id?: unknown;
             /** Updated At */
             updated_at?: string | null;
+        };
+        /** GuardrailFindings */
+        GuardrailFindings: {
+            /** Findings */
+            findings: ({
+                [key: string]: components["schemas"]["JsonValue"];
+            } | components["schemas"]["JsonValue"][])[];
+            /** Guardrail Name */
+            guardrail_name: string;
         };
         /** GuardrailInfoResponse */
         GuardrailInfoResponse: {
@@ -62583,7 +62620,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApplyGuardrailResponse"] | {
+                    "application/json": components["schemas"]["ApplyGuardrailChainResponse"] | components["schemas"]["ApplyGuardrailResponse"] | {
                         [key: string]: components["schemas"]["JsonValue"];
                     } | components["schemas"]["JsonValue"][];
                 };
@@ -72584,7 +72621,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApplyGuardrailResponse"] | {
+                    "application/json": components["schemas"]["ApplyGuardrailChainResponse"] | components["schemas"]["ApplyGuardrailResponse"] | {
                         [key: string]: components["schemas"]["JsonValue"];
                     } | components["schemas"]["JsonValue"][];
                 };
