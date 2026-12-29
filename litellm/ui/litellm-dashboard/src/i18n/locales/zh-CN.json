@@ -20650,7 +20650,7 @@
         },
         "identityTokenReference": {
           "label": "身份令牌引用",
-          "tooltip": "代理在每次交换时解析的 oidc/ 密钥引用，例如 oidc/env/VAR_NAME、oidc/github/<audience> 或 oidc/google/<audience>。不接受原始令牌。"
+          "tooltip": "代理在每次交换时解析的 oidc/ 密钥引用，例如 oidc/env/VAR_NAME、oidc/github/<audience>、oidc/google/<audience> 或 oidc/aws/<audience>。不接受原始令牌。"
         },
         "issuerUrl": {
           "label": "签发者 URL",

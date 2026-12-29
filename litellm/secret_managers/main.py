@@ -16,6 +16,7 @@ from litellm.caching.caching import DualCache
 from litellm.litellm_core_utils.env_utils import get_env_float
 from litellm.litellm_core_utils.single_flight import single_flight_lru_cache
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.secret_managers.get_aws_web_identity_token import get_aws_web_identity_token
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
 )
@@ -295,6 +296,7 @@ async def async_get_secret_str_with_env_fallback(
 
 LOCAL_OIDC_SECRET_PREFIXES: Final = ("oidc/file/", "oidc/env/")
 GOOGLE_OIDC_SECRET_PREFIX: Final = "oidc/google/"
+AWS_OIDC_SECRET_PREFIX: Final = "oidc/aws/"
 API_KEY_OIDC_SECRET_PREFIXES: Final = (*LOCAL_OIDC_SECRET_PREFIXES, GOOGLE_OIDC_SECRET_PREFIX)
 _GOOGLE_METADATA_DEFAULT_HOST: Final = "metadata.google.internal"
 _GOOGLE_METADATA_DEFAULT_TIMEOUT_SECONDS: Final = 3.0
@@ -327,7 +329,9 @@ class UnresolvableSecretReference:
 OidcResolver: TypeAlias = Callable[[str], "str | UnresolvableSecretReference"]
 
 
-_OIDC_PROVIDERS: Final = frozenset({"google", "circleci", "circleci_v2", "github", "azure", "file", "env", "env_path"})
+_OIDC_PROVIDERS: Final = frozenset(
+    {"google", "aws", "circleci", "circleci_v2", "github", "azure", "file", "env", "env_path"}
+)
 
 
 def oidc_reference_kind(reference: str) -> str:
@@ -534,6 +538,8 @@ def get_secret(
         # TODO: Add caching for HTTP requests
         if oidc_provider == "google":
             return _google_id_token(secret_name, oidc_aud, timeout=None)
+        elif oidc_provider == "aws":
+            return get_aws_web_identity_token(oidc_aud)
         elif oidc_provider == "circleci":
             # https://circleci.com/docs/openid-connect-tokens/
             env_secret = os.getenv("CIRCLE_OIDC_TOKEN")

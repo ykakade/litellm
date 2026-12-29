@@ -294,10 +294,13 @@ def _shares_one_assertion_across_workers(spec: TokenExchangeSpec) -> bool:
     single-use ``jti``. A source that mints its own assertion per exchange shares nothing with another
     worker, and a Google metadata-server token carries no ``jti`` (Anthropic only enforces single use on
     assertions that do), so a stored token would only hand a mandatory refresh back the token it is
-    replacing. Neither reads the store, finds a hit there, or puts its minted token on disk."""
-    from litellm.secret_managers.main import GOOGLE_OIDC_SECRET_PREFIX
+    replacing. AWS issues a new token on every read, so no two workers ever hold the same one. None of
+    them reads the store, finds a hit there, or puts its minted token on disk."""
+    from litellm.secret_managers.main import AWS_OIDC_SECRET_PREFIX, GOOGLE_OIDC_SECRET_PREFIX
 
-    return spec.assertion_source is None and not spec.assertion_ref.startswith(GOOGLE_OIDC_SECRET_PREFIX)
+    return spec.assertion_source is None and not spec.assertion_ref.startswith(
+        (AWS_OIDC_SECRET_PREFIX, GOOGLE_OIDC_SECRET_PREFIX)
+    )
 
 
 def _assertion_digest(assertion: SecretStr) -> str:

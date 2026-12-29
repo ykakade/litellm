@@ -566,7 +566,8 @@ def _validated_inline_ref(value: str) -> str:
     raise litellm.AuthenticationError(
         message=(
             "anthropic_identity_token must be an oidc/ secret reference such as oidc/env/VAR_NAME,"
-            " oidc/file//absolute/path, oidc/github/<audience>, or oidc/google/<audience>."
+            " oidc/file//absolute/path, oidc/github/<audience>, oidc/google/<audience>,"
+            " or oidc/aws/<audience>."
             " Raw identity tokens and oidc/env_path/ references are not accepted;"
             " to pass a token directly, export it and reference it as oidc/env/VAR_NAME"
         ),

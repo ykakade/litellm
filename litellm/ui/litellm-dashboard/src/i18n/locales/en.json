@@ -21057,7 +21057,7 @@
         },
         "identityTokenReference": {
           "label": "Identity Token Reference",
-          "tooltip": "An oidc/ secret reference the proxy resolves on each exchange, such as oidc/env/VAR_NAME, oidc/github/<audience>, or oidc/google/<audience>. Raw tokens are not accepted."
+          "tooltip": "An oidc/ secret reference the proxy resolves on each exchange, such as oidc/env/VAR_NAME, oidc/github/<audience>, oidc/google/<audience>, or oidc/aws/<audience>. Raw tokens are not accepted."
         },
         "issuerUrl": {
           "label": "Issuer URL",

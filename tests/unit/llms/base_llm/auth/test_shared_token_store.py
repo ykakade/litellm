@@ -135,6 +135,21 @@ def test_a_google_metadata_assertion_is_exchanged_again_inside_the_mandatory_win
     assert stored_files(tmp_path) == [], "a re-exchangeable assertion has no token to share across workers"
 
 
+def test_an_aws_assertion_is_exchanged_by_each_worker_and_keeps_its_token_off_disk(tmp_path: Path):
+    """AWS signs a new token on every read, so a stored token could never be matched to another worker's
+    assertion and writing it to disk would only expose it."""
+    aws_ref: Final = "oidc/aws/https://api.anthropic.com"
+    poster: Final = SingleUsePoster()
+    store: Final = FileTokenStore(tmp_path)
+    spec: Final = make_spec(assertion_ref=aws_ref)
+
+    minted(store_engine(poster, store, reader={aws_ref: "aws-token-1"}).get_token(spec))
+    minted(store_engine(poster, store, reader={aws_ref: "aws-token-2"}).get_token(spec))
+
+    assert [request["assertion"] for request in poster.requests] == ["aws-token-1", "aws-token-2"]
+    assert stored_files(tmp_path) == []
+
+
 def test_a_token_file_assertion_still_serves_the_stored_token_inside_the_mandatory_window(tmp_path: Path):
     """The projected token file is the case the store was built for: with the file unrotated, a second
     exchange would only be refused as ``jti_reused``, so the stored token keeps serving until it dies."""
